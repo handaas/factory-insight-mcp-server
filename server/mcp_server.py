@@ -9,7 +9,7 @@ import sys
 
 load_dotenv()
 
-mcp = FastMCP("工厂信息分析洞察", instructions="工厂信息分析洞察", dependencies=["python-dotenv", "requests"])
+mcp = FastMCP("工厂运营透析", instructions="工厂运营透析", dependencies=["python-dotenv", "requests"])
 
 INTEGRATOR_ID = os.environ.get("INTEGRATOR_ID")
 SECRET_ID = os.environ.get("SECRET_ID")
