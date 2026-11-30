@@ -2,9 +2,11 @@
 import json
 import os
 from hashlib import md5
+from typing import Annotated, Any
 import requests
 from mcp.server.fastmcp import FastMCP
 from dotenv import load_dotenv
+from pydantic import Field
 import sys
 
 load_dotenv()
@@ -67,9 +69,22 @@ def call_api(product_id: str, params: dict) -> dict:
             return f"接口调用失败，状态码：{response.status_code}"
     except Exception as e:
         return "查询失败"
-    
+
+
+def _pagination_error(page_index: Any, page_size: Any, maximum: int = 50) -> dict | None:
+    if isinstance(page_index, bool) or not isinstance(page_index, int) or page_index < 1:
+        return {"error": "pageIndex 必须为大于等于 1 的整数", "parameter": "pageIndex"}
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= maximum:
+        return {"error": f"pageSize 必须为 1 到 {maximum} 之间的整数", "parameter": "pageSize"}
+    return None
+
+
 @mcp.tool()
-def factory_insight_fuzzy_search(matchKeyword: str, pageIndex: int = 1, pageSize: int = 50) -> dict:
+def factory_insight_fuzzy_search(
+    matchKeyword: str,
+    pageIndex: Annotated[int, Field(ge=1)] = 1,
+    pageSize: Annotated[int, Field(ge=1, le=50)] = 50,
+) -> dict:
     """
     该接口的功能是根据提供的企业名称、人名、品牌、产品、岗位等关键词模糊查询相关企业列表。返回匹配的企业列表及其详细信息，用于查找和识别特定的企业信息。
 
@@ -77,7 +92,7 @@ def factory_insight_fuzzy_search(matchKeyword: str, pageIndex: int = 1, pageSize
     请求参数:
     - matchKeyword: 匹配关键词 类型：string - 查询各类信息包含匹配关键词的企业
     - pageIndex: 分页开始位置 类型：int - 默认从1开始
-    - pageSize: 分页结束位置 类型：int - 一页最多获取50条数据, 不能超过50, 超过50的统一用50代替
+    - pageSize: 分页结束位置 类型：int - 一页最多获取50条数据，范围 1-50
 
     返回参数:
     - total: 总数 类型：int
@@ -114,6 +129,9 @@ def factory_insight_fuzzy_search(matchKeyword: str, pageIndex: int = 1, pageSize
             - catchReason.socialCreditCode: 统一社会信用代码 类型：list of string
 
     """
+    if error := _pagination_error(pageIndex, pageSize, 50):
+        return error
+
     # 构建请求参数
     params = {
         'matchKeyword': matchKeyword,
@@ -204,15 +222,20 @@ def factory_insight_factory_capabilities(matchKeyword: str, keywordType: str = N
 
 
 @mcp.tool()
-def factory_insight_factory_search(matchKeyword: str, keywordType: str, pageIndex: int = 1, pageSize: int = 10,
-                   address: list = []) -> dict:
+def factory_insight_factory_search(
+    matchKeyword: str,
+    keywordType: str,
+    pageIndex: Annotated[int, Field(ge=1)] = 1,
+    pageSize: Annotated[int, Field(ge=1, le=10)] = 10,
+    address: list = [],
+) -> dict:
     """
     该接口的功能是根据用户输入的条件（如工厂名称、主营产品、产品名称以及地理位置关键词）搜索符合条件的工厂信息(注意：该接口地区是必填项)，并返回包括企业基本信息和统计总数的结果列表。该接口可能用于企业采购部门筛选供应商、市场调研机构搜集数据、或者政府相关部门进行经济数据分析等场景，帮助用户快速找到并评估潜在的合作工厂或市场竞争者。
 
 
     请求参数:
     - pageIndex: 页码 类型：int - 默认从1开始
-    - pageSize: 分页大小 类型：int - 一页最多获取10条, 不能超过10, 超过10的统一用10代替
+    - pageSize: 分页大小 类型：int - 一页最多获取10条，范围 1-10
     - matchKeyword: 工厂名称、主营产品、产品名称以及地理位置关键词 类型：string - 必填项
     - address: 地区 类型：list of list - 参考如下格式：[["广东省","中山市"],["广东省","潮州市"]] - 必填项，注意此处是双层列表，每个子列表表示一个地区，可以是省份或者省市。
     - keywordType: 主体类型 类型：select - 主体类型枚举值（综合搜索，工厂名称，主营产品，产品名称
@@ -227,6 +250,9 @@ def factory_insight_factory_search(matchKeyword: str, keywordType: str, pageInde
     - total: 总数 类型：int - 最大显示100001
     - nameId: 企业id 类型：string
     """
+    if error := _pagination_error(pageIndex, pageSize, 10):
+        return error
+
     # 处理address参数，将其转换为JSON字符串，以满足API要求
     if address and isinstance(address, list):
         if not isinstance(address[0], list):
