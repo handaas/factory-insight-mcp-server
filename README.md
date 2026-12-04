@@ -10,6 +10,7 @@
 - ⚙️ 工厂生产能力评估
 - 🔧 工厂搜索筛选
 - 📍 工厂地理分布分析
+- 🏭 企业工厂综合档案查询
 
 ## 环境要求
 
@@ -219,6 +220,18 @@ python server/mcp_server.py streamable-http
   - `mainProducts`: 主营产品
   - `regCapital`: 注册资本
 
+### 6. factory_insight_factory_info
+**功能**: 企业工厂综合档案查询
+
+查询企业工厂综合信息，包含所在地区、设备清单、账期风险提示、代理品牌及营业额参考等信息。
+
+**参数**:
+- `matchKeyword` (必需): 匹配关键词 - 企业名称/注册号/统一社会信用代码/企业id
+- `keywordType` (可选): 主体类型 - name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码
+
+**返回值**:
+- 企业工厂地区、设备、品牌与经营参考信息
+
 ## 使用场景
 
 1. **供应商评估**: 评估制造商的生产能力和技术水平，筛选优质供应商
@@ -258,3 +271,6 @@ python server/mcp_server.py streamable-http
 1. 广东省有哪些电子制造工厂？注册资本都是多少？
 2. 搜索一下主营"手机配件"的工厂？
 3. 浙江省的纺织工厂有哪些？
+
+### factory_insight_factory_info (企业工厂综合档案查询)
+1. 查询某制造企业的工厂设备清单与综合档案信息
