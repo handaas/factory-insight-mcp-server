@@ -8,6 +8,9 @@ from mcp.server.fastmcp import FastMCP
 from dotenv import load_dotenv
 from pydantic import Field
 import sys
+import threading
+import time
+from requests.adapters import HTTPAdapter
 
 load_dotenv()
 
@@ -16,6 +19,98 @@ mcp = FastMCP("工厂运营透析", instructions="工厂运营透析", dependenc
 INTEGRATOR_ID = os.environ.get("INTEGRATOR_ID")
 SECRET_ID = os.environ.get("SECRET_ID")
 SECRET_KEY = os.environ.get("SECRET_KEY")
+
+DEFAULT_PRODUCT_QPS = 5.0
+
+
+def _resolve_product_qps(default: float = DEFAULT_PRODUCT_QPS) -> float:
+    raw = os.environ.get("HANDAAS_PRODUCT_QPS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    if val != val or val == float("inf") or val == float("-inf"):
+        return default
+    return val
+
+
+_RATE_LIMIT_SLEEP = time.sleep
+
+
+class _ProductRateLimiter:
+    """相同 product_id 的单机频率限制器（默认 5 QPS，不同商品互不阻塞）。"""
+
+    def __init__(self, qps=None, sleep_fn=None):
+        self._fixed_qps = qps
+        self._sleep = sleep_fn or _RATE_LIMIT_SLEEP
+        self._lock = threading.Lock()
+        self._next_allowed = {}
+
+    def _qps(self) -> float:
+        return _resolve_product_qps() if self._fixed_qps is None else self._fixed_qps
+
+    def acquire(self, product_id: str) -> float:
+        qps = self._qps()
+        if qps <= 0 or not product_id:
+            return 0.0
+        interval = 1.0 / qps
+        with self._lock:
+            now = time.monotonic()
+            if len(self._next_allowed) > 1024:
+                self._next_allowed = {k: v for k, v in self._next_allowed.items() if v > now}
+            scheduled = self._next_allowed.get(product_id, now)
+            if scheduled < now:
+                scheduled = now
+            self._next_allowed[product_id] = scheduled + interval
+            wait = scheduled - now
+        if wait > 0:
+            self._sleep(wait)
+        return wait
+
+    def reset(self, product_id=None) -> None:
+        with self._lock:
+            if product_id is None:
+                self._next_allowed.clear()
+            else:
+                self._next_allowed.pop(product_id, None)
+
+
+_PRODUCT_RATE_LIMITER = _ProductRateLimiter()
+
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                sess = requests.Session()
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                _HTTP_SESSION = sess
+    return _HTTP_SESSION
+
+
+def _is_unpatched_requests_post() -> bool:
+    fn = getattr(requests, "post", None)
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", "") == "requests.api"
+        and getattr(fn, "__name__", "") == "post"
+    )
+
+
+def _post_gateway(url, **kwargs):
+    if not _is_unpatched_requests_post():
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
 
 def call_api(product_id: str, params: dict) -> dict:
     """
@@ -61,7 +156,8 @@ def call_api(product_id: str, params: dict) -> dict:
     # 调用API
     url = f'https://console.handaas.com/api/v1/integrator/call_api/{INTEGRATOR_ID}'
     try:
-        response = requests.post(url, data=call_params, timeout=30)
+        _PRODUCT_RATE_LIMITER.acquire(product_id)
+        response = _post_gateway(url, data=call_params, timeout=30)
         if response.status_code == 200:
             try:
                 response_json = response.json()
@@ -334,6 +430,212 @@ def factory_insight_factory_info(matchKeyword: str, keywordType: str = None) -> 
     params = {"matchKeyword": matchKeyword, "keywordType": keywordType}
     return call_api("66aa4eac4bb1f40b86c46ebd", {k: v for k, v in params.items() if v is not None})
 
+
+
+
+# =============================================================================
+# 领域深度分析内化增强工具（原实验期跨源验证高价值工具合并入本服务，实现单 MCP 闭环）
+# =============================================================================
+
+@mcp.tool()
+def factory_insight_chattel_mortgage(matchKeyword: str, keywordType: str = None) -> dict:
+    """
+    该接口的功能是查询企业的动产抵押信息，提供有关动产抵押的详细数据，包括抵押的数量、列表信息以及相关主体和债权信息。可能的使用场景包括金融机构在进行信贷审批时评估企业资产负债情况，法律和金融分析师在制作企业信用报告时验证抵押信息，以及企业与合作伙伴在商讨业务合作时提供的资产担保状况核实。通过输入企业的各种标识信息，可以精准获取该企业的动产抵押记录，有助于评估企业的财务稳定性和信用状况。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码)
+
+    返回参数:
+    - mortgageCount: 动产抵押数量 类型：int
+    - mortgageInfoList: 动产抵押列表 类型：list of dict
+        - authority: 登记机关 类型：string
+        - mortgageId: 登记编号 类型：dict
+        - date: 登记日期 类型：string
+        - amount: 被担保债权数额 类型：string
+        - publicationDate: 公示日期 类型：string
+        - term: 债务人履行债务的期限 类型：string
+        - type: 种类 类型：string
+        - guaranteedCreditorInfo: 被担保主债券信息 类型：dict
+        - mortgageeList: 抵押权人信息 类型：list of dict
+        - scope: 担保的范围 类型：string
+        - identifacationNo: 证件号码 类型：string
+        - identificationType: 证件类型 类型：string
+        - address: 抵押权人住所地 类型：string
+        - amount: 数额 类型：string
+        - name: 抵押权人名称 类型：string
+        - owner: 所有权或使用权归属 类型：string
+        - name: 抵押物名称 类型：string
+        - remark: 备注 类型：string
+        - detail: 抵押物详情 类型：string - 数量、质量、状况、所在地等情况
+        - pawnList: 抵押物信息 类型：list of dict
+        - revokeInfo: 注销信息 类型：dict
+        - date: 注销日期 类型：string
+        - reason: 注销原因 类型：string
+    """
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('66a0e19aa84e3d948a9fc373', params)
+
+
+@mcp.tool()
+def factory_insight_litigation_risk_profile(matchKeyword: str, keywordType: str = None) -> dict:
+    """
+    该接口的功能是查询企业的法律诉讼风险情况，输出包括法院公告、立案公告、开庭公告、裁判文书、被执行人、失信被执行人和限制高消费等信息，帮助用户评估企业的法律风险状况。该接口可能用于信贷风险评估、投资决策支持、企业合规审核、大数据分析中的舆情监测等场景，在这些场合中，获取企业的法律风险信息可以支持更全面的风险评估和决策过程。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码）
+
+    返回参数:
+    
+    """
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('66bb1aa834d3cd3e43928163', params)
+
+
+@mcp.tool()
+def factory_insight_penalties(matchKeyword: str, keywordType: str = None) -> dict:
+    """
+    该接口的功能是查询某一企业行政处罚记录，包括处罚的详细信息，如处罚原因、结果、决定机关等。它可以用于企业合规审查、信用评估、合作前调查等场景。例如，企业在招标或融资前对自身或合作方进行法律合规性检查，防范合作风险；金融机构在贷款审核中审查企业信用风险，确保交易安全；政府监管部门进行定期监督检查，促进市场健康发展。通过该接口获取的详细处罚信息，可以帮助判断企业在市场中的信誉和法律合规情况，辅助决策过程。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码）
+
+    返回参数:
+    - punishmentCount: 行政处罚数量 类型：int
+    - punishmentList: 行政处罚列表 类型：list of dict
+        - punishContent: 行政处罚内容 类型：string
+        - punishAuthority: 决定机关 类型：string
+        - punishDecisionDate: 决定日期 类型：string
+        - punishId: 决定书文号 类型：string
+        - punishType: 违法行为类型 类型：string
+        - punishDate: 公示日期 类型：string
+    """
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('66a24a59515324c521d6610d', params)
+
+
+@mcp.tool()
+def factory_insight_enterprise_qualifications(
+    matchKeyword: str,
+    keywordType: str = None,
+    pageIndex: Annotated[int, Field(ge=1)] = 1,
+    pageSize: Annotated[int, Field(ge=1, le=10)] = 10,
+) -> dict:
+    """
+    该接口的功能是查询和返回企业的资质信息，通过输入企业名称、注册号、统一社会信用代码或企业ID等信息，能够获取企业的资质总数、资质信息列表、企业资质分类、资质类型、发布年份、发布日期、资质级别、发布单位、高新行业分类以及绿色设计等多维度数据。此接口可广泛应用于企业合作评估、项目招投标、行业监管、市场调研等场景，帮助用户全面了解企业的资质水平和专业能力。例如，企业在参与项目投标时，可利用该接口查询自身资质是否符合要求；合作伙伴可通过此接口核实企业的资质真实性，以评估合作风险；政府部门也可借此进行行业资质监管，规范市场秩序。
+
+
+    请求参数:
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码)
+    - pageIndex: 页码 类型：int - 默认从1开始
+    - pageSize: 分页大小 类型：int - 一页最多获取10条数据，范围 1-10
+
+    返回参数:
+    - total: 资质总数 类型：int
+    - resultList: 资质信息列表 类型：list of dict
+        - qualificationClasses: 企业资质分类 类型：string - 1：企业创新与成长类，2：科技研发与创新类，3：科技服务与孵化类，4：知识产权类，5：产业升级与转型类
+        - qualificationType: 资质类型 类型：string
+        - publishYear: 发布年份 类型：int
+        - publishDate: 发布日期 类型：string
+        - qualificationLevel: 资质级别 类型：string
+        - agency: 发布单位 类型：string
+        - highTechIndustryList: 高新行业分类 类型：list of string
+        - greenProducts: 绿色设计产品 类型：string
+    """
+    if error := _pagination_error(pageIndex, pageSize, 10):
+        return error
+
+    # 构建请求参数
+    params = {
+        'matchKeyword': matchKeyword,
+        'keywordType': keywordType,
+        'pageIndex': pageIndex,
+        'pageSize': pageSize,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('67f3b410ac893a1d33dadef5', params)
+
+
+@mcp.tool()
+def factory_insight_hitech_enterprise_cert(
+    matchKeyword: str,
+    pageIndex: Annotated[int, Field(ge=1)] = 1,
+    pageSize: Annotated[int, Field(ge=1, le=50)] = 10,
+    keywordType: str = None,
+) -> dict:
+    """
+    该接口的功能是查询特定企业的高新技术企业资质信息，包括证书状态、编号、发证机构等详细信息。具体用途在于帮助企业或者相关机构快速验证企业是否具备高新技术资质，以及资质的有效期限和类别。该接口可能的使用场景包括政府部门对企业资质的审查，投资公司在投资前对企业的资质核验，以及其他企业在进行商业合作前对合作方资质的审核。此查验过程能够提高业务决策的准确性和可靠性。
+
+
+    请求参数:
+    - pageIndex: 页码 类型：int - 默认从1开始
+    - matchKeyword: 匹配关键词 类型：string - 企业名称/注册号/统一社会信用代码/企业id，如果没有企业全称则先调取fuzzy_search接口获取企业全称。
+    - pageSize: 分页大小 类型：int - 一页最多获取50条数据，范围 1-50
+    - keywordType: 主体类型 类型：select - 主体类型枚举（name：企业名称，nameId：企业id，regNumber：注册号，socialCreditCode：统一社会信用代码)
+
+    返回参数:
+    - total: 总数 类型：int
+    - resultList: 列表结果 类型：list of dict
+        - certId: 证书编号 类型：string
+        - certStatus: 证书状态 类型：string
+        - certPublishTime: 颁证日期 类型：string
+        - certAuthority: 发证机构 类型：string
+        - certType: 资质类别 类型：string
+        - certExpireTime: 截止日期 类型：string
+    """
+    if error := _pagination_error(pageIndex, pageSize, 50):
+        return error
+
+    # 构建请求参数
+    params = {
+        'pageIndex': pageIndex,
+        'matchKeyword': matchKeyword,
+        'pageSize': pageSize,
+        'keywordType': keywordType,
+    }
+
+    # 过滤None值
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # 调用API
+    return call_api('669f8ec259dda752d9799950', params)
 
 if __name__ == "__main__":
     print("正在启动MCP服务...")
